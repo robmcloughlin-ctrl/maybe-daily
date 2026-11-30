@@ -1,6 +1,7 @@
 {
  "start_date": "2026-11-11",
  "post_hour_pacific": 8,
+ "jitter_minutes": 40,
  "paused": false,
  "week": {
   "Mon": "quote",

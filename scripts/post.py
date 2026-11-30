@@ -6,7 +6,7 @@ given as STATE_DIR (the workflow keeps that on the "state" branch), so a later
 run the same day skips anything already posted. Each platform is tried on its
 own: if one fails, the other still goes out, and the run is marked failed.
 """
-import json, os, sys, time, urllib.parse, urllib.request, urllib.error, re
+import json, os, random, sys, time, urllib.parse, urllib.request, urllib.error, re
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
 
@@ -150,6 +150,15 @@ def linkedin():
                               data=json.dumps(body).encode(), headers=H, secret=token)
     return f"post {headers.get('x-restli-id') or headers.get('X-RestLi-Id') or status}"
 
+
+# Post at a slightly different time each day rather than on the dot, but only
+# when something is actually due (later runs that find the markers skip this).
+due = [n for n in ("instagram", "linkedin") if cfg[n].get("on") and not os.path.exists(marker(n))]
+jitter = cfg.get("jitter_minutes", 0)
+if due and jitter and not (DRY or FORCE):
+    wait_s = random.randint(0, jitter * 60)
+    print(f"Waiting {wait_s // 60} min {wait_s % 60} s before posting.")
+    time.sleep(wait_s)
 
 failed = []
 for name, on, fn in (("instagram", cfg["instagram"].get("on"), instagram),
