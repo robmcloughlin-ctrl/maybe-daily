@@ -11,7 +11,7 @@ from datetime import datetime, date
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from schedule import plan, ROOT
+from schedule import plan, ROOT, DAYS
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
 BRANCH = os.environ.get("GITHUB_REF_NAME", "main")
@@ -23,6 +23,9 @@ os.makedirs(STATE, exist_ok=True)
 cfg = json.load(open(os.path.join(ROOT, "config.json")))
 now = datetime.now(ZoneInfo("America/Los_Angeles"))
 today = now.date()
+# Test runs can pretend it's another day (e.g. a Reel day) with TEST_DATE=YYYY-MM-DD.
+if DRY and os.environ.get("TEST_DATE"):
+    today = date.fromisoformat(os.environ["TEST_DATE"])
 
 if cfg.get("paused"):
     print("Paused in config.json; nothing to do."); sys.exit(0)
@@ -36,6 +39,19 @@ post = p["post"]
 print(f"Today ({p['date']}, {p['kind']}): {post['id']}: {post['text']}")
 image_path = os.path.join(ROOT, post["image"])
 image_url = f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/{post['image']}"
+
+# On Reel days (config.json "reel_days"), post the video version if it has been made;
+# otherwise fall back to the still card, so a missing video never stops the day's post.
+reel_path = os.path.join(ROOT, "reels", f"{post['id']}.mp4")
+REEL = DAYS[today.weekday()] in cfg.get("reel_days", []) and os.path.exists(reel_path)
+reel_url = f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/reels/{post['id']}.mp4"
+reel_info = {}
+if REEL:
+    try: reel_info = json.load(open(reel_path[:-4] + ".json"))
+    except (OSError, ValueError): pass
+elif DAYS[today.weekday()] in cfg.get("reel_days", []):
+    print(f"No Reel made for {post['id']} yet; posting the card instead.")
+print("Format: " + ("Reel" if REEL else "card"))
 
 
 def http(method, url, data=None, headers=None, secret=""):
@@ -69,8 +85,15 @@ def instagram():
             return http("GET", f"{api}/{path}?{q}", secret=token)[2]
         return http("POST", f"{api}/{path}", data=q.encode(), secret=token)[2]
 
+    def create():
+        if REEL:
+            extra = {"thumb_offset": reel_info["thumb_ms"]} if reel_info.get("thumb_ms") else {}
+            return call("POST", f"{user}/media", media_type="REELS", video_url=reel_url,
+                        caption=post["caption"], share_to_feed="true", **extra)["id"]
+        return call("POST", f"{user}/media", image_url=image_url, caption=post["caption"])["id"]
+
     try:
-        container = call("POST", f"{user}/media", image_url=image_url, caption=post["caption"])["id"]
+        container = create()
     except RuntimeError:
         # Tokens made with Instagram login use graph.instagram.com instead. Try that,
         # and say which account the token belongs to, to make setup problems obvious.
@@ -82,14 +105,15 @@ def instagram():
             except RuntimeError as e:
                 print(f"  token doesn't work on {host.split('/')[2]}: {str(e)[:160]}")
         api = "https://graph.instagram.com/v23.0"
-        container = call("POST", f"{user}/media", image_url=image_url, caption=post["caption"])["id"]
-    for _ in range(30):
+        container = create()
+    what = "video" if REEL else "image"
+    for _ in range(90 if REEL else 30):  # videos take a minute or two to process
         status = call("GET", container, fields="status_code").get("status_code")
         if status == "FINISHED": break
-        if status == "ERROR": raise RuntimeError("Instagram could not process the image.")
-        time.sleep(2)
+        if status == "ERROR": raise RuntimeError(f"Instagram could not process the {what}.")
+        time.sleep(5 if REEL else 2)
     else:
-        raise RuntimeError("Instagram took too long to process the image.")
+        raise RuntimeError(f"Instagram took too long to process the {what}.")
     if DRY:
         return "dry run: prepared, not published"
     media = call("POST", f"{user}/media_publish", creation_id=container)
@@ -126,6 +150,32 @@ def linkedin_token():
     return tok
 
 
+def linkedin_video(owner, token, H):
+    """Upload the Reel to LinkedIn's Videos API and wait until it's ready to post."""
+    data = open(reel_path, "rb").read()
+    init = http("POST", "https://api.linkedin.com/rest/videos?action=initializeUpload",
+                data=json.dumps({"initializeUploadRequest": {"owner": owner, "fileSizeBytes": len(data),
+                                 "uploadCaptions": False, "uploadThumbnail": False}}).encode(),
+                headers=H, secret=token)[2]["value"]
+    etags = []
+    for part in init["uploadInstructions"]:
+        chunk = data[part["firstByte"]:part["lastByte"] + 1]
+        _, hdrs, _ = http("PUT", part["uploadUrl"], data=chunk,
+                          headers={"Content-Type": "application/octet-stream"}, secret=token)
+        etags.append({k.lower(): v for k, v in hdrs.items()}.get("etag"))
+    video = init["video"]
+    http("POST", "https://api.linkedin.com/rest/videos?action=finalizeUpload",
+         data=json.dumps({"finalizeUploadRequest": {"video": video, "uploadToken": init.get("uploadToken", ""),
+                          "uploadedPartIds": etags}}).encode(), headers=H, secret=token)
+    for _ in range(60):
+        st = http("GET", f"https://api.linkedin.com/rest/videos/{urllib.parse.quote(video)}",
+                  headers=H, secret=token)[2].get("status")
+        if st == "AVAILABLE": return video
+        if st == "PROCESSING_FAILED": raise RuntimeError("LinkedIn could not process the video.")
+        time.sleep(5)
+    raise RuntimeError("LinkedIn took too long to process the video.")
+
+
 def linkedin():
     org = cfg["linkedin"].get("organization_id")
     if not org:
@@ -134,13 +184,18 @@ def linkedin():
     owner = f"urn:li:organization:{org}"
     H = {"Authorization": f"Bearer {token}", "LinkedIn-Version": cfg["linkedin"]["api_version"],
          "X-Restli-Protocol-Version": "2.0.0", "Content-Type": "application/json"}
-    init = http("POST", "https://api.linkedin.com/rest/images?action=initializeUpload",
-                data=json.dumps({"initializeUploadRequest": {"owner": owner}}).encode(), headers=H, secret=token)[2]
-    upload_url, image_urn = init["value"]["uploadUrl"], init["value"]["image"]
-    http("PUT", upload_url, data=open(image_path, "rb").read(),
-         headers={"Authorization": f"Bearer {token}", "Content-Type": "image/jpeg"}, secret=token)
+    if REEL and cfg["linkedin"].get("video", True):
+        image_urn = linkedin_video(owner, token, H)
+        kind = "video"
+    else:
+        init = http("POST", "https://api.linkedin.com/rest/images?action=initializeUpload",
+                    data=json.dumps({"initializeUploadRequest": {"owner": owner}}).encode(), headers=H, secret=token)[2]
+        upload_url, image_urn = init["value"]["uploadUrl"], init["value"]["image"]
+        http("PUT", upload_url, data=open(image_path, "rb").read(),
+             headers={"Authorization": f"Bearer {token}", "Content-Type": "image/jpeg"}, secret=token)
+        kind = "image"
     if DRY:
-        return f"dry run: image uploaded as {image_urn}, nothing posted"
+        return f"dry run: {kind} uploaded as {image_urn}, nothing posted"
     body = {"author": owner, "commentary": li_text(post["linkedin"]), "visibility": "PUBLIC",
             "distribution": {"feedDistribution": "MAIN_FEED", "targetEntities": [],
                              "thirdPartyDistributionChannels": []},

@@ -52,3 +52,10 @@ LinkedIn tokens last 60 days. Ten days before this one runs out, an issue opens 
 
 ## How it runs
 Each day just after 8 am Pacific, a Claude scheduled task ("Maybe daily post trigger") adds a line to `trigger/runs.log`, and that push starts `.github/workflows/daily-post.yml` straight away. The workflow also tries every hour from 7 am to 2 pm Pacific as a backup, because GitHub often skips timed runs. The first run at or after 8 am waits a random 0–40 minutes (`jitter_minutes` in `config.json`) so posts don't land on the same minute every day, then posts; later runs see the day's marker on the `state` branch and skip. Instagram fetches the card from this repository's public URL, so the repository has to stay public.
+
+## Reels
+On the days listed in `reel_days` in `config.json` (Mon, Wed, Sat), the day's quote goes out as a Reel on Instagram and as a native video on the LinkedIn page, instead of the still card. Each Reel shows the line phrase by phrase, then an end card, over the Maybe theme song (`audio/maybe-theme.mp3`, Rob's own music).
+- The **Build reels** workflow (`scripts/render_reels.py`) makes the next three weeks of Reels every Sunday, and whenever the Reel design, the audio, `posts.json` or `config.json` changes. It deletes old ones so the repository doesn't keep growing.
+- If a Reel hasn't been made for a Reel day, that day's still card goes out instead.
+- **Fewer or more Reels:** edit `reel_days`. **Keep LinkedIn on cards:** set `linkedin.video` to `false`.
+- **Test a Reel day without posting:** Actions → Daily post → Run workflow, tick "Test only", and enter a Reel day's date under test_date.

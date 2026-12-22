@@ -20,6 +20,10 @@ on:
         description: "Ignore the time-of-day check"
         type: boolean
         default: true
+      test_date:
+        description: "Test only: pretend it's this date (YYYY-MM-DD), e.g. to try a Reel day"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -49,6 +53,7 @@ jobs:
           LI_CLIENT_SECRET: ${{ secrets.LI_CLIENT_SECRET }}
           DRY_RUN: ${{ inputs.dry_run }}
           FORCE: ${{ inputs.force }}
+          TEST_DATE: ${{ inputs.test_date }}
           STATE_DIR: st
         run: python scripts/post.py
       - name: Save what was posted
